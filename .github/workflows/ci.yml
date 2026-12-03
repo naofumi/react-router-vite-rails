@@ -104,7 +104,7 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
 
       - name: Set up Chrome
-        uses: browser-actions/setup-chrome@v1
+        uses: browser-actions/setup-chrome@v2
 
       - name: Build React Router app for system tests
         run: bin/rails react_router:preview
