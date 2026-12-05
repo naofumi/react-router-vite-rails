@@ -38,8 +38,40 @@ jobs:
           REPO: ${{ github.repository }}
           EVENT_NAME: ${{ github.event_name }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
+          BASE_REF: ${{ github.event.pull_request.base.ref || github.event.repository.default_branch }}
         run: |
           set -uo pipefail
+
+          # True when every ruleset-required check on the head succeeded and
+          # every check that is not success is outside that required set.
+          required_checks_green() {
+            local number="$1"
+            local sha required checks
+            sha=$(gh pr view "$number" --repo "$REPO" --json headRefOid --jq .headRefOid) || return 1
+            required=$(gh api "repos/${REPO}/rules/branches/${BASE_REF}" \
+              --jq '[.[] | select(.type=="required_status_checks") | .parameters.required_status_checks[].context] | unique') || return 1
+            checks=$(gh api "repos/${REPO}/commits/${sha}/check-runs?filter=latest&per_page=100" \
+              --jq '{total: .total_count, checks: [.check_runs[] | {name, conclusion}]}') || return 1
+            jq -e -n --argjson required "$required" --argjson payload "$checks" '
+              ($required | length) > 0
+              and ($payload.total == ($payload.checks | length))
+              and all($required[]; . as $name | any($payload.checks[]; .name == $name and .conclusion == "success"))
+              and all($payload.checks[];
+                    .conclusion == "success" or (.name as $n | $required | index($n) | not))
+            ' >/dev/null
+          }
+
+          merge_now() {
+            local number="$1"
+            local output
+            echo "#$number is mergeable; merging now"
+            if output=$(gh pr merge "$number" --repo "$REPO" --squash 2>&1); then
+              printf '%s\n' "$output"
+              return 0
+            fi
+            printf '%s\n' "$output" >&2
+            return 1
+          }
 
           merge_one() {
             local number="$1"
@@ -51,16 +83,18 @@ jobs:
             fi
             printf '%s\n' "$output" >&2
 
-            # Already green and mergeable: `gh pr merge --auto` fails with
-            # "Pull request is in clean status". Merge immediately instead.
+            # `gh pr merge --auto` fails with "in clean status" when the pull
+            # request is already green. Merge it now. "in unstable status" is
+            # that case plus a non-required check still non-green (often an
+            # earlier failed run of this job). Merge only after every required
+            # check on this head succeeded.
             if printf '%s\n' "$output" | grep -Eqi 'in clean status|already mergeable'; then
-              echo "#$number is already mergeable; merging now"
-              if output=$(gh pr merge "$number" --repo "$REPO" --squash 2>&1); then
-                printf '%s\n' "$output"
-                return 0
-              fi
-              printf '%s\n' "$output" >&2
-              return 1
+              merge_now "$number"
+              return $?
+            fi
+            if printf '%s\n' "$output" | grep -Eqi 'in unstable status' && required_checks_green "$number"; then
+              merge_now "$number"
+              return $?
             fi
 
             method=$(gh pr view "$number" --repo "$REPO" --json autoMergeRequest --jq '.autoMergeRequest.mergeMethod // ""' || true)
