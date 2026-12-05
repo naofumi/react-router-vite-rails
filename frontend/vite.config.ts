@@ -1,12 +1,17 @@
 import { reactRouter } from "@react-router/dev/vite";
 import tailwindcss from "@tailwindcss/vite";
 import { defineConfig } from "vite";
-import tsconfigPaths from "vite-tsconfig-paths";
 
 const railsEnv = process.env.RAILS_ENV || 'development'
 
 export default defineConfig({
-  plugins: [tailwindcss(), reactRouter(), tsconfigPaths()],
+  plugins: [tailwindcss(), reactRouter()],
+  resolve: {
+    // vite-tsconfig-paths pulled tsconfck 3, whose TypeScript 5 peer could
+    // not be satisfied by the app's TypeScript 7, so npm nested
+    // typescript@5.9.3. Dependabot dropped that nested entry and `npm ci` failed.
+    tsconfigPaths: true,
+  },
   build: {
     assetsDir: "assets",
     // Set to true if you want sourcemaps in your build.
