@@ -6,10 +6,10 @@ updates:
       interval: weekly
     open-pull-requests-limit: 10
     groups:
-      bundler-minor-and-patch:
-        update-types:
-          - minor
-          - patch
+      bundler:
+        applies-to: version-updates
+        patterns:
+          - "*"
 
   - package-ecosystem: npm
     directory: "/frontend"
@@ -17,15 +17,10 @@ updates:
       interval: weekly
     open-pull-requests-limit: 10
     groups:
-      react-router-toolchain:
+      npm:
+        applies-to: version-updates
         patterns:
-          - "react-router"
-          - "@react-router/*"
-          - "typescript"
-      npm-minor-and-patch:
-        update-types:
-          - minor
-          - patch
+          - "*"
 
   - package-ecosystem: github-actions
     directory: "/"
@@ -33,7 +28,7 @@ updates:
       interval: weekly
     open-pull-requests-limit: 10
     groups:
-      github-actions-minor-and-patch:
-        update-types:
-          - minor
-          - patch
+      github-actions:
+        applies-to: version-updates
+        patterns:
+          - "*"
