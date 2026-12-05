@@ -1,129 +1,106 @@
-name: Merge tested Dependabot updates
+name: Dependabot auto-merge
+
+# Arm GitHub auto-merge on Dependabot pull requests, including majors.
+# Other pull requests are ignored.
+#
+# main's ruleset requires the CI jobs (lint, scan_js, scan_ruby, test,
+# typecheck) and does not require the branch to be up to date, so native
+# auto-merge waits for those checks and can merge a behind-but-green PR.
+# A workflow_run merge is only needed when a repo has no required checks,
+# because auto-merge would otherwise merge as soon as it is enabled.
 
 on:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [main]
+  workflow_dispatch:
 
-permissions: {}
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: dependabot-auto-merge
+  cancel-in-progress: false
 
 jobs:
-  merge:
+  dependabot:
     if: >-
-      github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.head_repository.id == github.event.repository.id &&
-      github.event.workflow_run.actor.login == 'dependabot[bot]'
+      github.event_name != 'pull_request' ||
+      (github.event.pull_request.user.login == 'dependabot[bot]' &&
+       github.event.pull_request.draft == false)
     runs-on: ubuntu-latest
-    permissions:
-      actions: read
-      contents: write
-      pull-requests: read
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
-      - name: Squash-merge the exact tested update
+      - name: Enable auto-merge for Dependabot pull requests
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          python3 - <<'PY'
-          import json
-          import os
-          from urllib.error import HTTPError
-          from urllib.parse import urlencode
-          from urllib.request import Request, urlopen
+          set -uo pipefail
 
-          with open(os.environ['GITHUB_EVENT_PATH']) as file:
-              event = json.load(file)
-          repository = event['repository']
-          run = event['workflow_run']
-          bot = 'dependabot[bot]'
-          branch = run.get('head_branch') or ''
-          sha = run.get('head_sha')
-          base = repository['default_branch']
-          root = f"{os.environ['GITHUB_API_URL']}/repos/{repository['full_name']}"
-          headers = {
-              'Accept': 'application/vnd.github+json',
-              'Authorization': f"Bearer {os.environ['GH_TOKEN']}",
-              'X-GitHub-Api-Version': '2022-11-28',
+          merge_one() {
+            local number="$1"
+            local output method state
+
+            if output=$(gh pr merge "$number" --repo "$REPO" --auto --squash 2>&1); then
+              printf '%s\n' "$output"
+              return 0
+            fi
+            printf '%s\n' "$output" >&2
+
+            # Already green and mergeable: `gh pr merge --auto` fails with
+            # "Pull request is in clean status". Merge immediately instead.
+            if printf '%s\n' "$output" | grep -Eqi 'in clean status|already mergeable'; then
+              echo "#$number is already mergeable; merging now"
+              if output=$(gh pr merge "$number" --repo "$REPO" --squash 2>&1); then
+                printf '%s\n' "$output"
+                return 0
+              fi
+              printf '%s\n' "$output" >&2
+              return 1
+            fi
+
+            method=$(gh pr view "$number" --repo "$REPO" --json autoMergeRequest --jq '.autoMergeRequest.mergeMethod // ""' || true)
+            if [ "$method" = "SQUASH" ]; then
+              echo "Auto-merge already enabled for #$number"
+              return 0
+            fi
+
+            state=$(gh pr view "$number" --repo "$REPO" --json state --jq '.state' || true)
+            if [ "$state" = "MERGED" ] || [ "$state" = "CLOSED" ]; then
+              echo "#$number is $state"
+              return 0
+            fi
+
+            echo "Could not enable auto-merge for #$number"
+            return 1
           }
 
-          def api(path, query=None, data=None):
-              url = root + path + (f'?{urlencode(query)}' if query else '')
-              body = json.dumps(data).encode() if data is not None else None
-              request = Request(url, data=body, headers=headers,
-                                method='PUT' if body is not None else 'GET')
-              if body is not None:
-                  request.add_header('Content-Type', 'application/json')
-              with urlopen(request, timeout=30) as response:
-                  return json.load(response)
+          failed=0
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            merge_one "$PR_NUMBER" || failed=1
+          else
+            found=0
+            while IFS= read -r number; do
+              [ -z "$number" ] && continue
+              found=1
+              merge_one "$number" || failed=1
+            done < <(
+              gh pr list \
+                --repo "$REPO" \
+                --base main \
+                --state open \
+                --author "app/dependabot" \
+                --limit 100 \
+                --json number,isDraft \
+                --jq '.[] | select(.isDraft | not) | .number'
+            )
+            if [ "$found" -eq 0 ]; then
+              echo "No open Dependabot pull requests"
+            fi
+          fi
 
-          if run['path'] != '.github/workflows/ci.yml' or not sha:
-              raise SystemExit('No trusted CI run matched.')
-
-          allowed = {
-              'dependabot/bundler/': {'Gemfile', 'Gemfile.lock'},
-              'dependabot/npm_and_yarn/': {'frontend/package.json', 'frontend/package-lock.json'},
-              'dependabot/github_actions/': {'.github/workflows/ci.yml'},
-          }
-          paths = next((paths for prefix, paths in allowed.items() if branch.startswith(prefix)), None)
-          if paths is None:
-              raise SystemExit('No configured Dependabot ecosystem matched the branch.')
-
-          candidates = api('/pulls', {'state': 'open', 'head': f"{repository['owner']['login']}:{branch}", 'base': base})
-          if not candidates:
-              print('No open update pull request matched.')
-              raise SystemExit(0)
-          if len(candidates) != 1:
-              raise SystemExit('Ambiguous pull request match.')
-          pull = f"/pulls/{candidates[0]['number']}"
-          pr = api(pull)
-          if (pr['user']['login'] != bot or pr['user']['type'] != 'Bot' or
-              pr['head']['repo']['id'] != repository['id'] or pr['head']['ref'] != branch or
-              pr['base']['repo']['id'] != repository['id'] or pr['base']['ref'] != base or
-              pr['head']['sha'] != sha or pr['state'] != 'open' or pr['draft'] or pr['commits'] != 1):
-              print('The open pull request does not match the tested bot update.')
-              raise SystemExit(0)
-
-          commits = api(f'{pull}/commits')
-          if (len(commits) != 1 or commits[0]['sha'] != sha or
-              (commits[0].get('author') or {}).get('login') != bot or
-              not commits[0]['commit']['verification']['verified']):
-              print('The update is not one verified Dependabot commit.')
-              raise SystemExit(0)
-
-          files = api(f'{pull}/files')
-          if (not 1 <= pr['changed_files'] <= len(paths) or len(files) != pr['changed_files'] or
-              any(file['status'] != 'modified' or file['filename'] not in paths for file in files)):
-              print('The update touches files outside the supported dependency paths.')
-              raise SystemExit(0)
-
-          run_path = f"/actions/runs/{run['id']}/attempts/{run['run_attempt']}"
-          jobs = api(f'{run_path}/jobs', {'per_page': 100})['jobs']
-          required = {'scan_ruby', 'scan_js', 'lint', 'typecheck', 'test'}
-          checked = [job for job in jobs if job['name'] in required]
-          if len(checked) != len(required) or {job['name'] for job in checked} != required or any(
-              job['conclusion'] != 'success' for job in checked
-          ):
-              raise SystemExit('An expected CI job did not succeed.')
-
-          runs = api(f"/actions/workflows/{run['workflow_id']}/runs", {
-              'event': 'pull_request', 'branch': branch, 'head_sha': sha, 'per_page': 1,
-          })['workflow_runs']
-          if not runs or (runs[0]['id'], runs[0]['run_attempt'], runs[0]['conclusion']) != (
-              run['id'], run['run_attempt'], 'success'
-          ):
-              print('A later CI run superseded this result.')
-              raise SystemExit(0)
-
-          # GitHub enforces the branch rules, and the SHA prevents a head-change race.
-          try:
-              merge = api(f'{pull}/merge', data={'sha': sha, 'merge_method': 'squash'})
-          except HTTPError as error:
-              if error.code in {405, 409}:
-                  message = json.load(error).get('message', '')
-                  print(f'GitHub did not allow the merge ({error.code}) {message}')
-                  raise SystemExit(0)
-              raise
-          if not merge['merged']:
-              raise SystemExit(merge['message'])
-          print(f"Merged Dependabot PR #{pr['number']} as {merge['sha']}.")
-          PY
+          exit "$failed"
