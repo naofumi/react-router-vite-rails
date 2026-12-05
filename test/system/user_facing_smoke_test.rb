@@ -46,6 +46,10 @@ class UserFacingSmokeTest < ApplicationSystemTestCase
     assert_text "sazae@example.com"
 
     click_button "Logout"
+    # Logout clears the session in a fetch, then redirects to the React home
+    # page. Wait for that redirect before the next visit: visiting immediately
+    # aborts the DELETE and the browser keeps the signed-in session cookie.
+    assert_current_path "/react/"
     visit "/react/posts/new"
     assert_current_path "/react/sessions/new"
   end
